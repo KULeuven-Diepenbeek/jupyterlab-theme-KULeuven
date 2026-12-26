@@ -69,7 +69,7 @@ version_cmd = "hatch version"
 
 [tool.jupyter-releaser.hooks]
 before-build-npm = [
-    "python -m pip install 'jupyterlab>=4.0.0,<5'",
+    "python -m pip install 'jupyterlab>=4.6.0,<5'",
     "jlpm install --immutable",
     "jlpm build:prod"
 ]
