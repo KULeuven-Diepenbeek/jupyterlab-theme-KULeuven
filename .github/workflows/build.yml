@@ -3,33 +3,99 @@ name: Build
 on:
   push:
     branches: main
-    
+  pull_request:
+    branches: main
+
+permissions:
+  contents: read
+
 concurrency:
-  group: check-${{ github.ref }}
-  cancel-in-progress: true
+  group: check-${{ github.ref }}-${{ github.event_name == 'push' && github.sha || 'pr' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  publish:
+  build:
     runs-on: ubuntu-latest
+    outputs:
+      published-version: ${{ steps.published.outputs.version }}
     steps:
-      - name: setup python to build package
-        uses: actions/setup-python@v5
+      - uses: actions/checkout@v7.0.1
         with:
-          python-version: '3.12'
-      - name: install build
-        run: python -m pip install build
-      - uses: actions/checkout@v4
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@v7.1.0
         with:
-          node-version: '20.x'
-      - name: Install Node and TypeScript dependencies
-        run: |
-          yarn install --check-files
-          yarn add --dev typescript@latest @types/node@latest
-      - name: build package
+          python-version: '3.14'
+      - name: Set up Node.js
+        uses: actions/setup-node@v7.2.0
+        with:
+          node-version: '24.x'
+      - name: Install Python build tools
+        run: python -m pip install build 'jupyterlab>=4.7,<5'
+      - name: Install locked JavaScript dependencies
+        run: jlpm install --immutable
+      - name: Build the JupyterLab extension
+        run: jlpm build:prod
+      - name: Build Python packages
         run: python -m build --sdist --wheel . -o dist
-      - name: Publish to PyPi
-        uses: pypa/gh-action-pypi-publish@release/v1
+      - name: Verify the wheel installs the theme
+        shell: bash
+        run: |
+          python -m pip install --no-deps dist/*.whl
+          jupyter labextension list 2>&1 | grep -E 'jupyterlab-theme-KULeuven .*enabled.*OK'
+      - name: Verify the dependency files were not changed
+        run: git diff --exit-code HEAD -- package.json yarn.lock
+      - name: Detect a version change
+        id: version
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        shell: bash
+        env:
+          BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          if [[ "$BEFORE_SHA" == 0000000000000000000000000000000000000000 ]]; then
+            echo "No previous commit to compare; skipping publication."
+            exit 0
+          fi
+          previous_version=$(git show "$BEFORE_SHA:package.json" | node -p 'JSON.parse(require("node:fs").readFileSync(0, "utf8")).version')
+          version=$(node -p 'require("./package.json").version')
+          if [[ "$version" != "$previous_version" ]]; then
+            printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Publish to PyPI
+        id: publish
+        if: steps.version.outputs.version != ''
+        uses: pypa/gh-action-pypi-publish@v1.14.3
         with:
           password: ${{ secrets.PYPI_JANGENOE }}
+      - name: Record published version
+        id: published
+        if: steps.publish.outcome == 'success'
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: printf 'version=%s\n' "$VERSION" >> "$GITHUB_OUTPUT"
+
+  github-release:
+    needs: build
+    if: needs.build.outputs.published-version != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Create GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.build.outputs.published-version }}
+        run: |
+          tag="v$VERSION"
+          ref="refs/tags/$tag"
+          existing_ref=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$tag" \
+            | jq -r --arg ref "$ref" '.[] | select(.ref == $ref) | .ref')
+          if [[ -z "$existing_ref" ]]; then
+            gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" -f ref="$ref" -f sha="$GITHUB_SHA"
+          elif [[ "$(gh api "repos/$GITHUB_REPOSITORY/commits/$tag" --jq .sha)" != "$GITHUB_SHA" ]]; then
+            echo "::error::Tag $tag points to a different commit."
+            exit 1
+          fi
+          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes
